@@ -97,3 +97,7 @@ latency-probe --play "CABLE Input (VB-Audio Virtual Cable)" --record "CABLE Outp
 - Requires Windows (WASAPI). The binary is standalone.
 - Exclusive-mode endpoints cannot be loopback-captured; a mixer that grabs a
   hardware output exclusively must be measured at its virtual bus instead.
+
+## Licence
+
+MIT — see `LICENSE`.
