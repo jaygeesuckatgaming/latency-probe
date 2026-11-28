@@ -1,0 +1,20 @@
+﻿[package]
+name = "latency-probe"
+version = "0.2.0"
+edition = "2021"
+description = "Measures the end-to-end audio latency through a mixer by playing a chirp into one WASAPI endpoint and capturing the mixer's output by loopback"
+
+[dependencies]
+windows = { version = "0.54", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
