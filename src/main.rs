@@ -53,7 +53,7 @@ fn parse_args() -> Result<Options, String> {
         init_test: false,
         play: None,
         record: None,
-        seconds: 20.0,
+        seconds: 120.0,
         level_db: -20.0,
         chirp_ms: 30.0,
         spacing_ms: 2000.0,
@@ -128,7 +128,7 @@ fn print_help() {
          \x20 --play NAME       endpoint the chirp is rendered to (the mixer's input)\n\
          \x20 --record NAME     endpoint whose loopback is captured (the mixer's output);\n\
          \x20                   defaults to --play when the mixer loops back to the same device\n\
-         \x20 --seconds N       capture duration (default 20)\n\
+         \x20 --seconds N       capture duration (default 120)\n\
          \x20 --level-db X      chirp level, dBFS (default -20)\n\
          \x20 --chirp-ms X      chirp length (default 30)\n\
          \x20 --spacing-ms X    time between chirps (default 2000)\n\

@@ -3,24 +3,35 @@
 Measures end-to-end audio latency through a mixer on Windows.
 
 A short chirp is rendered into one endpoint (the mixer's input) and captured from
-another (the mixer's output or one of its virtual buses). A line fit over all
-detected bursts gives the latency extrapolated to the start, plus the fit
-residual and the clock drift between the two endpoints.
+another (the mixer's output or one of its virtual buses). Bursts in the first
+part of the run are dropped, because a freshly opened capture stream primes
+deeper than it settles; the reported figure is the median of the remaining
+bursts, with the line fit, drift and residual shown as diagnostics.
 
 ```
 play    Speakers (Audio Mixer Cable 01)
-record  Speakers (Realtek(R) Audio)  [loopback]
-rate    48000 Hz, 2 ch     level -12.0 dBFS
-bursts  30 of 30
-latency 41.51 ms   (extrapolated to t=0, residual 0.6 ms)
-probe   0.2.0 (build 2026-11-28)
+record  Speakers (Audio Mixer Cable 02)  [loopback]
+rate    48000 Hz, 2 ch     level -34.8 dBFS
+bursts  44 of 59   (settled after 30 s)
+steady  44.58 ms   (median of the settled bursts)
+fit     44.92 ms at t=0, -5.0 ms/min (-5 ppm), residual 0.9 ms
+drift   ok (limit 50 ppm)
+probe   0.3.0 (build 2026-11-29)
 ```
 
-- `latency` — the number to report.
-- `residual` — fit error; under ~1 ms means the bursts agreed.
-- `bursts N of M` — missing bursts mean dropouts or two copies of the audio.
-- `drift` — shows only when the two endpoints' clocks differ by more than
-  1 ms/min; useful for spotting a cable whose clock does not track the output.
+- `steady` — the number to report.
+- `fit` / `residual` — the line through the settled bursts; a residual under
+  ~1 ms means the bursts agreed with each other.
+- `drift` — clock difference between the two endpoints. Past
+  `--drift-limit-ppm` (default 50) the run is rejected with exit code 2: the two
+  devices were not tracking each other, so the figure is not a latency.
+- `bursts N of M` — M includes the bursts dropped by the settle window; missing
+  bursts mean dropouts or two copies of the audio.
+
+One 30 s run is not enough. Five repeats of an unchanged configuration spread
+10 ms on the machine this was built on, because each run lands somewhere in that
+priming transient. Use at least 120 s and take the median of three runs — that
+is what `docs\measure-latency.ps1` in Audio Mixer PRO does.
 
 Both timestamps come from WASAPI (QPC), so the figure includes both devices'
 buffering and everything the mixer does in between. Nothing about any particular
@@ -51,7 +62,9 @@ Other options:
 | `--chirp-ms N` | chirp length (default 30). Use 60 for mixers whose processing smears a short chirp |
 | `--spacing-ms N` | time between chirps (default 2000) |
 | `--level-db X` | chirp level (default −20) |
-| `--seconds N` | capture length (default 20) |
+| `--seconds N` | capture length (default 120) |
+| `--settle-ms N` | drop the first N ms of bursts before fitting (default: a quarter of `--seconds`, max 30 s) |
+| `--drift-limit-ppm N` | reject the run above this clock difference (default 50) |
 | `--json` | machine-readable result |
 | `--debug` | per-burst matches |
 | `--periods` | each endpoint's shared-mode engine periods |
