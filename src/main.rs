@@ -20,7 +20,7 @@ const DECIMATE_HZ: u32 = 8_000;
 const PEAK_RATIO: f64 = 0.45;
 
 /// Stamped into every result so a pasted table says which build produced it.
-const PROBE_BUILD: &str = "2026-11-28";
+const PROBE_BUILD: &str = "2026-11-29";
 
 struct Options {
     list: bool,
@@ -32,6 +32,15 @@ struct Options {
     level_db: f32,
     chirp_ms: f32,
     spacing_ms: f64,
+    /// Bursts at the start of the run to drop before anything is fitted. The
+    /// capture stream primes deeper than it settles, so a short run reports
+    /// wherever it landed in that transient: measured spread of 10 ms across
+    /// runs of one unchanged configuration.
+    settle_ms: Option<f64>,
+    /// Above this the two endpoints are not tracking each other, the fit is a
+    /// bad model of the run, and the result should be discarded rather than
+    /// published.
+    drift_limit_ppm: f64,
     json: bool,
     version: bool,
     debug: bool,
@@ -48,6 +57,8 @@ fn parse_args() -> Result<Options, String> {
         level_db: -20.0,
         chirp_ms: 30.0,
         spacing_ms: 2000.0,
+        settle_ms: None,
+        drift_limit_ppm: 50.0,
         json: false,
         version: false,
         debug: false,
@@ -84,6 +95,18 @@ fn parse_args() -> Result<Options, String> {
                     .parse()
                     .map_err(|_| "--spacing-ms must be a number".to_string())?
             }
+            "--settle-ms" => {
+                options.settle_ms = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--settle-ms must be a number".to_string())?,
+                )
+            }
+            "--drift-limit-ppm" => {
+                options.drift_limit_ppm = value()?
+                    .parse()
+                    .map_err(|_| "--drift-limit-ppm must be a number".to_string())?
+            }
             "--json" => options.json = true,
             "--version" | "-V" => options.version = true,
             "--debug" => options.debug = true,
@@ -109,6 +132,10 @@ fn print_help() {
          \x20 --level-db X      chirp level, dBFS (default -20)\n\
          \x20 --chirp-ms X      chirp length (default 30)\n\
          \x20 --spacing-ms X    time between chirps (default 2000)\n\
+         \x20 --settle-ms X     drop bursts in the first X ms before fitting\n\
+         \x20                   (default: a quarter of --seconds, max 30000)\n\
+         \x20 --drift-limit-ppm X  reject the run above this clock difference\n\
+         \x20                   (default 50; exit code 2)\n\
          \x20 --json            machine readable result\n\
          \x20 --list            list active render endpoints\n\
          \x20 --periods         show each endpoint's shared-mode engine periods\n\
@@ -599,16 +626,35 @@ fn analyse(
         })
         .collect();
 
+    // Settle window. Every run opens a fresh capture stream, and its first
+    // seconds sit a buffer deeper than the steady state before the engine
+    // converges: five 30 s runs of one unchanged configuration spread 10 ms
+    // because of it. Fitting only the settled part is what makes two runs
+    // comparable. A run too short to afford the window keeps every burst.
+    let x0 = points.iter().map(|(x, _)| *x).fold(f64::INFINITY, f64::min);
+    let settle_default = (options.seconds * 250.0).min(30_000.0);
+    let settle_ms = options.settle_ms.unwrap_or(settle_default).max(0.0);
+    let settled: Vec<(f64, f64)> = points
+        .iter()
+        .filter(|(x, _)| (x - x0) * 1000.0 >= settle_ms)
+        .cloned()
+        .collect();
+    let (fitted, settle_ms) = if settled.len() >= 6 {
+        (settled, settle_ms)
+    } else {
+        (points, 0.0)
+    };
+
     // One outlier pass: a false correlation peak lands anywhere.
-    let (intercept, slope) = fit_line(&points);
-    let residuals: Vec<f64> = points
+    let (intercept, slope) = fit_line(&fitted);
+    let residuals: Vec<f64> = fitted
         .iter()
         .map(|(x, y)| y - (intercept + slope * x))
         .collect();
     let mut sorted_res: Vec<f64> = residuals.iter().map(|r| r.abs()).collect();
     sorted_res.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let limit = (sorted_res[sorted_res.len() / 2] * 4.0).clamp(3.0, 25.0);
-    let kept_points: Vec<(f64, f64)> = points
+    let kept_points: Vec<(f64, f64)> = fitted
         .iter()
         .zip(residuals.iter())
         .filter(|(_, r)| r.abs() <= limit)
@@ -630,26 +676,45 @@ fn analyse(
             .sum();
         (sum / (kept_points.len().max(2) - 1) as f64).sqrt()
     };
+    // The reported figure is the median of the settled bursts, not the
+    // intercept: the intercept depends on where the fit's origin is and is
+    // swung by any remaining slope, while the median is the delay the room
+    // actually heard for most of the run.
+    let mut ys: Vec<f64> = kept_points.iter().map(|(_, y)| *y).collect();
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let steady = median(&ys);
     let drift_per_minute = drift_per_second * 60.0;
     let ppm = drift_per_second * 1000.0;
     let bursts = kept_points.len();
+    let valid = ppm.abs() <= options.drift_limit_ppm;
+    let settle_s = settle_ms / 1000.0;
 
     if options.json {
         println!(
             "{{\"ok\":true,\"play\":\"{}\",\"record\":\"{}\",\"rate\":{},\"level_dbfs\":{:.1},\
-             \"bursts\":{},\"latency_ms\":{:.2},\"drift_ms_per_min\":{:.2},\"residual_ms\":{:.2},\
-             \"probe\":\"{}\",\"build\":\"{}\"}}",
+             \"bursts\":{},\"bursts_total\":{},\"settle_s\":{:.1},\"latency_ms\":{:.2},\
+             \"steady_ms\":{:.2},\"fit_ms\":{:.2},\"drift_ms_per_min\":{:.2},\"ppm\":{:.0},\
+             \"valid\":{},\"residual_ms\":{:.2},\"probe\":\"{}\",\"build\":\"{}\"}}",
             escape(play_label),
             escape(record_label),
             capture.format.rate,
             level,
             bursts,
+            chirp_starts.len(),
+            settle_s,
+            steady,
+            steady,
             latency,
             drift_per_minute,
+            ppm,
+            valid,
             residual,
             env!("CARGO_PKG_VERSION"),
             PROBE_BUILD
         );
+        if !valid {
+            std::process::exit(2);
+        }
         return Ok(());
     }
 
@@ -659,18 +724,23 @@ fn analyse(
         "rate    {} Hz, {} ch     level {:.1} dBFS",
         capture.format.rate, capture.format.channels, level
     );
-    println!("bursts  {bursts} of {}", chirp_starts.len());
     println!(
-        "latency {:.2} ms   (extrapolated to t=0, residual {:.1} ms)",
-        latency, residual
+        "bursts  {bursts} of {}   (settled after {settle_s:.0} s)",
+        chirp_starts.len()
     );
-    if drift_per_minute.abs() >= 1.0 {
+    println!("steady  {steady:.2} ms   (median of the settled bursts)");
+    println!(
+        "fit     {latency:.2} ms at t=0, {drift_per_minute:+.1} ms/min ({ppm:+.0} ppm), residual {residual:.1} ms",
+    );
+    if valid {
+        println!("drift   ok (limit {:.0} ppm)", options.drift_limit_ppm);
+    } else {
         println!(
-            "drift   {:+.1} ms/min   (endpoint clocks differ by {:+.0} ppm)",
-            drift_per_minute, ppm
+            "drift   REJECTED: {ppm:+.0} ppm exceeds {:.0} ppm - the endpoints were not tracking; run again",
+            options.drift_limit_ppm
         );
     }
-    if latency < 0.0 {
+    if steady < 0.0 {
         println!("warning: negative latency - check --play and --record are the right endpoints");
     }
     println!(
@@ -678,7 +748,23 @@ fn analyse(
         env!("CARGO_PKG_VERSION"),
         PROBE_BUILD
     );
+    if !valid {
+        std::process::exit(2);
+    }
     Ok(())
+}
+
+/// Median of an already-sorted slice; even lengths average the middle pair.
+fn median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    }
 }
 
 /// Absolute gap between two instants, without relying on subtraction order.\nfn distance(a: Instant, b: Instant) -> std::time::Duration {\n    if a >= b { a.duration_since(b) } else { b.duration_since(a) }\n}\n\n/// Absolute gap between two instants, without relying on subtraction order.
